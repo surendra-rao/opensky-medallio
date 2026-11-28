@@ -12,12 +12,12 @@ import time
 from src.common.config import get_settings
 from src.common.logger import get_logger
 from src.ingestion.opensky_client import OpenSkyClient, OpenSkyError
-from src.ingestion.writer import LocalBronzeWriter
+from src.ingestion.writer import LocalBronzeWriter, MinioBronzeWriter, make_writer
 
 log = get_logger("ingest")
 
 
-def ingest_once(client: OpenSkyClient, writer: LocalBronzeWriter) -> bool:
+def ingest_once(client: OpenSkyClient, writer: LocalBronzeWriter | MinioBronzeWriter) -> bool:
     try:
         resp = client.get_states()
     except OpenSkyError as exc:
@@ -40,7 +40,8 @@ def main() -> None:
         log.warning("No OPENSKY_CLIENT_ID/SECRET found - running anonymously (400 credits/day)")
 
     client = OpenSkyClient(settings)
-    writer = LocalBronzeWriter(settings.bronze_root)
+    writer = make_writer(settings)
+    log.info("Bronze backend: %s", settings.bronze_backend)
 
     if not args.loop:
         ingest_once(client, writer)

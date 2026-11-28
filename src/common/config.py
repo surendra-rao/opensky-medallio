@@ -31,7 +31,12 @@ class Settings:
     ))
     api_base_url: str = field(default_factory=lambda: os.getenv(
         "OPENSKY_API_BASE_URL", "https://opensky-network.org/api"))
+    bronze_backend: str = field(default_factory=lambda: os.getenv("BRONZE_BACKEND", "local").lower())
     bronze_root: Path = field(default_factory=lambda: Path(os.getenv("BRONZE_ROOT", "data/bronze")))
+    minio_endpoint: str = field(default_factory=lambda: os.getenv("MINIO_ENDPOINT", "http://localhost:9000"))
+    minio_access_key: str = field(default_factory=lambda: os.getenv("MINIO_ACCESS_KEY", ""))
+    minio_secret_key: str = field(default_factory=lambda: os.getenv("MINIO_SECRET_KEY", ""))
+    minio_bucket: str = field(default_factory=lambda: os.getenv("MINIO_BUCKET", "bronze"))
     poll_interval_seconds: int = field(default_factory=lambda: int(os.getenv("POLL_INTERVAL_SECONDS", "300")))
     request_timeout: int = field(default_factory=lambda: int(os.getenv("REQUEST_TIMEOUT", "30")))
     max_retries: int = field(default_factory=lambda: int(os.getenv("MAX_RETRIES", "3")))
