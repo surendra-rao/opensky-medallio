@@ -1,0 +1,35 @@
+# Local stack for the OpenSky medallion pipeline.
+#
+#   docker compose up -d        # start
+#   docker compose ps           # status / health
+#   docker compose logs -f      # follow logs
+#   docker compose down         # stop (data is kept in the named volume)
+#   docker compose down -v      # stop AND delete all data
+#
+# Week 2 Day 1: MinIO only. Postgres (Day 3) and Airflow (Day 4) are added later.
+# Credentials come from .env - see .env.example.
+
+services:
+  minio:
+    # MinIO stopped publishing community images (minio/minio is gone from
+    # Docker Hub), so this uses Bitnami's frozen build of the same release:
+    # 2025-04-22, the last one with the full web console.
+    image: bitnamilegacy/minio:2025.4.22
+    container_name: opensky-minio
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:9000:9000"   # S3 API (used by boto3 from Day 2)
+      - "127.0.0.1:9001:9001"   # web console: http://localhost:9001
+    volumes:
+      - minio_data:/bitnami/minio/data   # survives container restarts
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  minio_data:
