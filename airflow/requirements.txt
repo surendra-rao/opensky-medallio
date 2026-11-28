@@ -1,0 +1,5 @@
+# Runtime packages for src/ inside the Airflow containers.
+# (requests is already in the Airflow image; pytest is not needed here.)
+python-dotenv>=1.0
+boto3>=1.34
+psycopg[binary]>=3.2

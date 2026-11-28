@@ -1,13 +1,53 @@
 # Local stack for the OpenSky medallion pipeline.
 #
-#   docker compose up -d        # start
-#   docker compose ps           # status / health
-#   docker compose logs -f      # follow logs
-#   docker compose down         # stop (data is kept in the named volume)
-#   docker compose down -v      # stop AND delete all data
+#   docker compose up -d --build   # start (rebuilds the Airflow image if needed)
+#   docker compose ps              # status / health
+#   docker compose logs -f         # follow logs
+#   docker compose down            # stop (data is kept in the named volumes)
+#   docker compose down -v         # stop AND delete all data
 #
-# Week 2: MinIO (Day 1) and Postgres (Day 3). Airflow is added on Day 4.
+# Week 2: MinIO (Day 1), Postgres (Day 3), Airflow (Day 4).
 # Credentials come from .env - see .env.example.
+
+# Shared by every Airflow service. Based on the official Airflow 3.3.2
+# docker-compose.yaml, trimmed for a laptop: LocalExecutor instead of
+# Celery (so no Redis or worker), no triggerer, and our own Postgres.
+x-airflow-common: &airflow-common
+  build: ./airflow
+  image: opensky-airflow:3.3.2
+  environment: &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor   # tasks run inside the scheduler container
+    AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/airflow
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?set AIRFLOW_FERNET_KEY in .env}
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:?set AIRFLOW_JWT_SECRET in .env}
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-apiserver:8080/execution/
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    # --- our pipeline's settings (same names as .env, container hostnames) ---
+    PYTHONPATH: /opt/airflow             # so DAGs can `import src.…`
+    OPENSKY_CLIENT_ID: ${OPENSKY_CLIENT_ID:-}
+    OPENSKY_CLIENT_SECRET: ${OPENSKY_CLIENT_SECRET:-}
+    BRONZE_BACKEND: minio
+    MINIO_ENDPOINT: http://minio:9000
+    MINIO_ACCESS_KEY: ${MINIO_ROOT_USER}
+    MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
+    MINIO_BUCKET: ${MINIO_BUCKET:-bronze}
+    POSTGRES_HOST: postgres
+    POSTGRES_PORT: "5432"
+    POSTGRES_DB: ${POSTGRES_DB:-opensky}
+    POSTGRES_USER: ${POSTGRES_USER}
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./src:/opt/airflow/src:ro          # pipeline code, edited on the host
+    - airflow_logs:/opt/airflow/logs
+  depends_on: &airflow-common-depends-on
+    postgres:
+      condition: service_healthy
+    minio:
+      condition: service_healthy
 
 services:
   minio:
@@ -50,6 +90,72 @@ services:
       retries: 5
     restart: unless-stopped
 
+  # One-off: migrates the airflow DB and creates the admin user, then exits.
+  airflow-init:
+    <<: *airflow-common
+    container_name: opensky-airflow-init
+    command: version
+    environment:
+      <<: *airflow-common-env
+      _AIRFLOW_DB_MIGRATE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: ${AIRFLOW_ADMIN_USER:-admin}
+      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:?set AIRFLOW_ADMIN_PASSWORD in .env}
+
+  # Web UI + REST API + the execution API that running tasks report to.
+  airflow-apiserver:
+    <<: *airflow-common
+    container_name: opensky-airflow-apiserver
+    command: api-server
+    ports:
+      - "127.0.0.1:8080:8080"   # http://localhost:8080
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  # Decides what runs when, and (LocalExecutor) runs the tasks.
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: opensky-airflow-scheduler
+    command: scheduler
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type SchedulerJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  # Parses files in dags/ into DAGs (a separate process since Airflow 3).
+  airflow-dag-processor:
+    <<: *airflow-common
+    container_name: opensky-airflow-dag-processor
+    command: dag-processor
+    healthcheck:
+      test: ["CMD-SHELL", 'airflow jobs check --job-type DagProcessorJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
 volumes:
   minio_data:
   pg_data:
+  airflow_logs:
