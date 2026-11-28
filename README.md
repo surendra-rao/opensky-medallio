@@ -351,5 +351,129 @@ and Airflow's own metadata DB), and the **Airflow** scheduler and web UI.
 - Swappable writer design: same `write()` for local, MinIO, and (Week 5) ADLS
 - Containerised local stack that maps to Azure: MinIO → ADLS Gen2, Airflow → ADF
 
-## Next: Week 3
-PySpark + Delta Lake Silver layer: read new Bronze partitions from MinIO, flatten, dedupe and MERGE.
+---
+
+## Week 3 plan (Nov 30 – Dec 6, 1–2 hrs/day): Silver layer with PySpark + Delta Lake
+
+Goal: turn raw Bronze JSON into a clean, typed, deduplicated table that you can query,
+and that loads only new data and can be re-run safely.
+
+```
+MinIO  s3://bronze/opensky/states/…/run_*.json          (raw, never changed)
+   │  read only files newer than the watermark
+   ▼
+PySpark job  src/silver/flight_positions_silver.py
+   ├─ explode the states array → one row per aircraft per snapshot
+   ├─ map the 17 positional fields to named, typed columns (explicit schema)
+   ├─ clean: trim callsign, convert units, add lineage columns
+   ├─ run_quality_checks()  ──► bad rows ──► silver.flight_positions_quarantine
+   └─ MERGE good rows on (icao24, time_position)
+   ▼
+MinIO  s3://silver/flight_positions/   (Delta table, partitioned by date)
+       s3://silver/dim_airports/ , s3://silver/dim_aircraft/  (reference data)
+Postgres  audit.watermarks   (last Bronze file processed)
+          audit.pipeline_runs (pipeline = 'silver_positions')
+```
+
+**Project rules for Silver** (from `.claude/skills/medallion-pipeline`):
+- File names follow `src/<layer>/<entity>_<layer>.py`.
+- Silver and Gold schemas are always written out explicitly, never inferred.
+- Every Silver job calls `run_quality_checks()` from `src/common/dq.py` before writing.
+- The dedup key is documented at the top of the module.
+- Every transform has a test in `tests/silver/`.
+- Use `logging`, never `print`.
+
+> Memory: Spark runs alongside Airflow, so keep Docker Desktop at **8 GB** and run Spark
+> in local mode with a 2 GB driver. If the laptop struggles, pause the DAG while you
+> develop and turn it back on at the end of the day.
+
+### Day 1 – Mon Nov 30: Spark + Delta in Docker
+1. Learn the core ideas: DataFrame, lazy evaluation (transformations vs actions), partitions, and what Delta adds on top of Parquet (a transaction log → ACID writes, `MERGE`, time travel).
+2. Add a `spark` service to `docker-compose.yml`, built from `spark/Dockerfile`: Python, Java, PySpark, `delta-spark`, the `hadoop-aws` jars for MinIO (`s3a://`), and JupyterLab for exploring. Pin all versions so they're known to work together.
+3. Create a `silver` bucket in MinIO.
+4. Add `src/common/spark.py` with `get_spark()`: one place that sets up Delta and the MinIO connection, using the same `.env` settings as Week 2.
+5. In a notebook, read one Bronze file from `s3a://bronze/…` and run `printSchema()` and `show()`.
+   ✅ Done when: Spark reads Bronze from MinIO, and you can explain lazy evaluation in one sentence.
+
+### Day 2 – Tue Dec 1: Bronze → Silver transform
+1. Create `src/silver/flight_positions_silver.py`. Write the Bronze envelope schema **explicitly** (`StructType`). `states` is an array of arrays with mixed types, so read it as strings and cast each field.
+2. `explode` the states, then map the 17 positions to named columns: `icao24`, `callsign`, `origin_country`, `time_position`, `last_contact`, `longitude`, `latitude`, `baro_altitude`, `on_ground`, `velocity`, `true_track`, `vertical_rate`, `geo_altitude`, `squawk`, `spi`, `position_source` (drop `sensors`, which is always null for `/states/all`).
+3. Clean the data:
+   - `trim(callsign)`, and turn empty strings into `NULL`
+   - turn epoch seconds into `TIMESTAMP` (UTC)
+   - add `altitude_ft` (× 3.28084) and `velocity_kmh` (× 3.6), and keep the original columns
+   - add lineage columns: `bronze_run_id`, `ingested_at`, `source_file`
+4. Add `tests/silver/test_flight_positions_silver.py` that uses a small local SparkSession and 2–3 hand-written state rows, including a null callsign and a null position.
+   ✅ Done when: the test passes and `df.show()` displays readable, typed rows.
+   💡 Interview note: why keep the original units *and* the converted ones? Silver must not lose information.
+
+### Day 3 – Wed Dec 2: Data quality and quarantine
+1. Create `src/common/dq.py` with `run_quality_checks(df, rules) -> (good_df, bad_df)`. Each rule has a name and a condition. A bad row gets a `failed_rules` column listing every rule it broke.
+2. Rules for flight positions:
+
+   | rule | check |
+   |---|---|
+   | `icao24_valid` | not null, 6 hex characters |
+   | `position_present` | latitude and longitude not null |
+   | `in_bbox` | inside the India box (lat 6–37, lon 68–98) |
+   | `altitude_sane` | `baro_altitude` null or between -500 and 20,000 m |
+   | `velocity_sane` | `velocity` null or between 0 and 400 m/s |
+
+3. Write bad rows to a `flight_positions_quarantine` Delta table. **Never silently drop data.**
+4. Log a summary per batch: rows in, good, quarantined, and the count for each rule.
+5. Add tests in `tests/silver/test_dq.py`.
+   ✅ Done when: you can show which real Bronze rows failed and why, e.g. aircraft on the ground with no position.
+
+### Day 4 – Thu Dec 3: Incremental loads and idempotent MERGE
+1. Add an `audit.watermarks` table (`pipeline`, `last_value`, `updated_at`) in a new `sql/init/03_watermarks.sql`. Because init scripts only run on an empty volume, run it by hand this time with `psql`.
+2. The job lists Bronze objects whose `run_<epoch>` is newer than the watermark, processes only those, and moves the watermark forward **only after** the write succeeds.
+3. Write with Delta `MERGE` on the dedup key `(icao24, time_position)`: update the row if it exists, insert it if it doesn't. Partition the table by `date(time_position)`.
+4. Prove that re-running is safe:
+   - Run the job twice → the second run finds 0 new files.
+   - Reset the watermark and run again → the row count **doesn't change**.
+5. Log every run to `audit.pipeline_runs` with `pipeline = 'silver_positions'`, reusing `PipelineRunAudit`.
+   ✅ Done when: a re-run after resetting the watermark gives the same row count.
+   💡 Interview note: why `(icao24, time_position)` and not `run_id`? The same position report can appear in two snapshots if the aircraft hasn't sent a new one, so the key must describe the event, not the file it came from.
+
+### Day 5 – Fri Dec 4: Reference data (dimensions) and SCD Type 2
+1. Download two free CSVs into a new `reference/` bucket in MinIO:
+   - **OurAirports** `airports.csv`: airport codes, names and locations
+   - **OpenSky aircraft database**: `icao24` → registration, model, operator
+2. `src/silver/airports_silver.py` → `dim_airports`: filter to India and nearby airports, and overwrite on each load (**SCD Type 1**, because history doesn't matter here).
+3. `src/silver/aircraft_silver.py` → `dim_aircraft` with **SCD Type 2**: `valid_from`, `valid_to`, `is_current`. When an aircraft's operator or registration changes, close the old row and insert a new one.
+4. Test SCD2 by loading the file, editing one aircraft's operator in a copy, then loading again. You should see 2 rows for that aircraft, with only one `is_current = true`.
+5. Add tests for the SCD2 logic.
+   ✅ Done when: you can draw the before and after rows of an SCD2 change and explain when to use Type 1 vs Type 2.
+
+### Day 6 – Sat Dec 5: Orchestrate Silver in Airflow
+1. Add Java + PySpark to `airflow/Dockerfile` so tasks can run Spark in local mode, then rebuild with `docker compose up -d --build`.
+2. Create `dags/silver_dag.py`. Instead of a fixed schedule, use **Airflow Assets** (data-aware scheduling): the Bronze task declares an `outlet` Asset for the Bronze data, and the Silver DAG runs when that Asset is updated, with a batch of new files per run.
+   - Or, simpler: a `*/15` cron schedule. Pick one, and be ready to explain the trade-off.
+3. Make `max_active_runs=1` and add retries. MERGE + watermark make retries safe.
+4. Add Silver checks to `sql/checks/pipeline_health.sql`: Silver freshness, the quarantine rate, and Bronze runs not yet processed.
+5. *(Optional)* Upload a few Bronze files to **Databricks Free Edition** and run the same transform in a notebook. Note what changes (paths, Spark setup) and what doesn't (the transform code).
+   ✅ Done when: new Bronze files reach Silver automatically, with no manual steps.
+
+### Day 7 – Sun Dec 6: Explore, document and push
+1. Query Silver in a notebook:
+   - How many unique aircraft today?
+   - What are the top 10 callsign prefixes (airlines)?
+   - What share of rows is `on_ground`?
+   - What's the quarantine rate per rule?
+2. Look at the Delta history with `DESCRIBE HISTORY`, and read an older version (time travel).
+3. Update the architecture diagram and project structure at the top of this README, and add "What I learned in Week 3" with screenshots of the notebook queries, the Airflow DAG and the Delta files in MinIO.
+4. Commit and push: `git commit -m "Week 3: Silver layer with PySpark, Delta MERGE and data quality"`.
+   ✅ Done when: Bronze → Silver runs on its own, re-runs are safe, and every rejected row can be explained.
+
+### Interview talking points from Week 3
+- Explicit schemas vs schema inference: why Silver must never guess types
+- Incremental processing: the watermark moves only after a successful write
+- Idempotency: `MERGE` on a business key makes retries and backfills safe
+- Data quality with quarantine instead of silent drops; per-rule failure counts
+- SCD Type 1 vs Type 2, and how to implement Type 2 with `MERGE`
+- Delta Lake: ACID writes on object storage, time travel, partitioning by date
+- Data-aware scheduling with Airflow Assets vs a cron schedule
+
+## Next: Week 4
+Gold layer with dbt: flight sessions (gaps-and-islands with `LAG`), hourly traffic,
+airspace density grid, airline activity, and a Superset dashboard.
