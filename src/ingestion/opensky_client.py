@@ -26,6 +26,10 @@ class OpenSkyError(Exception):
     """Raised when the API cannot be reached after all retries."""
 
 
+class RateLimitedError(OpenSkyError):
+    """Credits exhausted - the run is skipped on purpose, not broken."""
+
+
 @dataclass
 class ApiResponse:
     body: dict
@@ -83,7 +87,7 @@ class OpenSkyClient:
             if resp.status_code == 429:
                 wait = int(resp.headers.get("X-Rate-Limit-Retry-After-Seconds", 60))
                 if wait > MAX_429_WAIT_SECONDS:
-                    raise OpenSkyError(
+                    raise RateLimitedError(
                         f"Rate limit exhausted; retry after {wait}s. Skipping this run.")
                 log.warning("429 Too Many Requests - waiting %ss", wait)
                 self._sleep(wait)

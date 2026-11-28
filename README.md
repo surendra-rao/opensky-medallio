@@ -192,7 +192,7 @@ and Airflow's own metadata DB), and the **Airflow** scheduler and web UI.
 
 ### Day 3 – Sat Nov 7: Postgres and the audit table
 1. Add **Postgres** to `docker-compose.yml`.
-2. Create `sql/pipeline_runs.sql` (run automatically on first start via `/docker-entrypoint-initdb.d`), with these columns:
+2. Create `sql/init/01_pipeline_runs.sql` (runs automatically on first start via `/docker-entrypoint-initdb.d`), with these columns:
 
    | column | meaning |
    |---|---|
@@ -205,7 +205,7 @@ and Airflow's own metadata DB), and the **Airflow** scheduler and web UI.
    | `error` | message when not `success` |
 
 3. Make `ingest_once()` insert one row per run, **including failed and skipped runs**. Those rows matter most.
-   ✅ Done when: `SELECT * FROM pipeline_runs ORDER BY started_at DESC;` shows your runs.
+   ✅ Done when: `SELECT * FROM audit.pipeline_runs ORDER BY started_at DESC;` shows your runs.
 
 ### Day 4 – Sun Nov 8: Airflow in Docker
 1. Add Airflow from the official `apache/airflow` image, using **LocalExecutor**. Skip the Celery/Redis setup from the official example because it's too heavy for a laptop.
@@ -231,12 +231,12 @@ and Airflow's own metadata DB), and the **Airflow** scheduler and web UI.
 2. Check health with SQL:
    ```sql
    -- success rate and credits used today
-   SELECT status, count(*), min(credits_left) FROM pipeline_runs
+   SELECT status, count(*), min(credits_left) FROM audit.pipeline_runs
    WHERE started_at::date = current_date GROUP BY status;
 
    -- gaps longer than 6 minutes between runs
    SELECT started_at, started_at - lag(started_at) OVER (ORDER BY started_at) AS gap
-   FROM pipeline_runs ORDER BY gap DESC NULLS LAST LIMIT 5;
+   FROM audit.pipeline_runs ORDER BY gap DESC NULLS LAST LIMIT 5;
    ```
 3. Break things on purpose:
    - `docker compose stop minio` → the task retries, then fails, and the audit row shows `failed`. Start MinIO again.

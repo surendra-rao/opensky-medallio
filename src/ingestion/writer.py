@@ -36,6 +36,11 @@ def build_envelope(resp: ApiResponse, run_id: str, ingested_at: datetime) -> dic
     }
 
 
+def new_run_id() -> str:
+    """Short id that ties a Bronze file to its pipeline_runs audit row."""
+    return uuid.uuid4().hex[:8]
+
+
 def partition_prefix(ingested_at: datetime) -> str:
     return f"opensky/states/date={ingested_at:%Y-%m-%d}/hour={ingested_at:%H}"
 
@@ -51,9 +56,10 @@ class LocalBronzeWriter:
     def partition_path(self, ingested_at: datetime) -> Path:
         return self.root / partition_prefix(ingested_at)
 
-    def write(self, resp: ApiResponse, ingested_at: datetime | None = None) -> Path:
+    def write(self, resp: ApiResponse, ingested_at: datetime | None = None,
+              run_id: str | None = None) -> Path:
         ingested_at = ingested_at or datetime.now(timezone.utc)
-        run_id = uuid.uuid4().hex[:8]
+        run_id = run_id or new_run_id()
         folder = self.partition_path(ingested_at)
         folder.mkdir(parents=True, exist_ok=True)
 
@@ -73,9 +79,10 @@ class MinioBronzeWriter:
         self.s3 = s3_client  # injectable so tests don't need a running MinIO
         self.bucket = bucket
 
-    def write(self, resp: ApiResponse, ingested_at: datetime | None = None) -> str:
+    def write(self, resp: ApiResponse, ingested_at: datetime | None = None,
+              run_id: str | None = None) -> str:
         ingested_at = ingested_at or datetime.now(timezone.utc)
-        run_id = uuid.uuid4().hex[:8]
+        run_id = run_id or new_run_id()
         key = f"{partition_prefix(ingested_at)}/{file_name(ingested_at, run_id)}"
 
         body = json.dumps(build_envelope(resp, run_id, ingested_at)).encode("utf-8")

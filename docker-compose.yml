@@ -6,7 +6,7 @@
 #   docker compose down         # stop (data is kept in the named volume)
 #   docker compose down -v      # stop AND delete all data
 #
-# Week 2 Day 1: MinIO only. Postgres (Day 3) and Airflow (Day 4) are added later.
+# Week 2: MinIO (Day 1) and Postgres (Day 3). Airflow is added on Day 4.
 # Credentials come from .env - see .env.example.
 
 services:
@@ -31,5 +31,25 @@ services:
       retries: 5
     restart: unless-stopped
 
+  postgres:
+    image: postgres:16.10-alpine
+    container_name: opensky-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-opensky}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./sql/init:/docker-entrypoint-initdb.d:ro   # runs once, on an empty volume
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
 volumes:
   minio_data:
+  pg_data:

@@ -37,6 +37,11 @@ class Settings:
     minio_access_key: str = field(default_factory=lambda: os.getenv("MINIO_ACCESS_KEY", ""))
     minio_secret_key: str = field(default_factory=lambda: os.getenv("MINIO_SECRET_KEY", ""))
     minio_bucket: str = field(default_factory=lambda: os.getenv("MINIO_BUCKET", "bronze"))
+    postgres_host: str = field(default_factory=lambda: os.getenv("POSTGRES_HOST", "localhost"))
+    postgres_port: int = field(default_factory=lambda: int(os.getenv("POSTGRES_PORT", "5432")))
+    postgres_db: str = field(default_factory=lambda: os.getenv("POSTGRES_DB", "opensky"))
+    postgres_user: str = field(default_factory=lambda: os.getenv("POSTGRES_USER", ""))
+    postgres_password: str = field(default_factory=lambda: os.getenv("POSTGRES_PASSWORD", ""))
     poll_interval_seconds: int = field(default_factory=lambda: int(os.getenv("POLL_INTERVAL_SECONDS", "300")))
     request_timeout: int = field(default_factory=lambda: int(os.getenv("REQUEST_TIMEOUT", "30")))
     max_retries: int = field(default_factory=lambda: int(os.getenv("MAX_RETRIES", "3")))
@@ -45,6 +50,10 @@ class Settings:
     @property
     def has_credentials(self) -> bool:
         return bool(self.client_id and self.client_secret)
+
+    @property
+    def has_postgres(self) -> bool:
+        return bool(self.postgres_user and self.postgres_password)
 
 
 def get_settings() -> Settings:
