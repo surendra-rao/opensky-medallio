@@ -37,17 +37,26 @@ WHERE gap > interval '6 minutes'
 ORDER BY gap DESC
 LIMIT 10;
 
-\echo '== 4. Credit usage per UTC day (OpenSky resets credits daily)'
-SELECT started_at::date                           AS day_utc,
-       count(*)                                   AS successful_calls,
-       max(credits_left) - min(credits_left)      AS credits_used,
-       round((max(credits_left) - min(credits_left))::numeric
-             / NULLIF(count(*) - 1, 0), 1)        AS credits_per_call,
-       min(credits_left)                          AS credits_left_at_end
-FROM audit.pipeline_runs
-WHERE pipeline = 'bronze_ingest' AND status = 'success'
-GROUP BY 1
-ORDER BY 1 DESC
+\echo '== 4. Credit usage per UTC day'
+-- Each API call lowers credits_left; OpenSky also tops credits back up during
+-- the day. So: compare every run with the previous one, add up the drops, and
+-- ignore the rises (refills). Failed runs count too - if the API answered
+-- (credits_left is set), the call was paid for even when the Bronze write failed.
+SELECT day_utc,
+       count(*)                             AS paid_calls,
+       sum(drop)                            AS credits_used,
+       round(avg(drop), 1)                  AS credits_per_call,
+       count(*) FILTER (WHERE status <> 'success') AS paid_but_not_saved
+FROM (
+    SELECT started_at::date AS day_utc,
+           status,
+           lag(credits_left) OVER (ORDER BY started_at) - credits_left AS drop
+    FROM audit.pipeline_runs
+    WHERE pipeline = 'bronze_ingest' AND credits_left IS NOT NULL
+) calls
+WHERE drop > 0          -- first row has no previous value; refills are negative
+GROUP BY day_utc
+ORDER BY day_utc DESC
 LIMIT 7;
 
 \echo '== 5. Recent problems (failed / skipped), newest first'

@@ -3,31 +3,79 @@
 End-to-end data engineering project: live aircraft positions over India from the
 OpenSky Network API, processed through **Bronze → Silver → Gold** layers.
 
-**Current stage: Week 1 – Bronze ingestion (local)**
+**Current stage: Week 2 complete – scheduled Bronze pipeline on Airflow + MinIO (Docker)**
 
 ```
-OpenSky API ──(every 5 min)──► run_ingest.py ──► data/bronze/opensky/states/date=…/hour=…/run_*.json
-                                 │
-                                 ├─ OAuth2 token cache + auto-refresh
-                                 ├─ retries: 5xx backoff, 429 wait, 401 re-auth
-                                 └─ metadata envelope (run_id, record_count, credits left…)
+                       ┌──────────────────── docker compose ─────────────────────┐
+                       │                                                         │
+OpenSky API            │  Airflow 3.3.2 (LocalExecutor)                          │
+/states/all  ◄─────────┼── ingest_bronze_dag  (*/5 min, 2 retries, catchup=off)  │
+India bbox             │      └─ ingest_once()                                   │
+   │                   │           ├─ OAuth2 token cache + auto-refresh          │
+   │ raw JSON          │           ├─ retries: 5xx backoff, 429 wait, 401 re-auth│
+   └──────────────────►│           │                                             │
+                       │           ├─► MinIO  s3://bronze/opensky/states/        │
+                       │           │          date=…/hour=…/run_<epoch>_<id>.json│
+                       │           │          (raw payload + metadata envelope)  │
+                       │           │                                             │
+                       │           └─► Postgres  audit.pipeline_runs             │
+                       │                 one row per attempt: running → success │
+                       │                 / skipped / failed, same run_id as file │
+                       └─────────────────────────────────────────────────────────┘
 ```
+
+## Quick start
+
+```bash
+cp .env.example .env               # fill in OpenSky client + generate the secrets listed inside
+docker compose up -d --build       # MinIO, Postgres, Airflow
+```
+
+| Service | URL | Login |
+|---|---|---|
+| Airflow UI | http://localhost:8080 | `AIRFLOW_ADMIN_USER` / `AIRFLOW_ADMIN_PASSWORD` |
+| MinIO console | http://localhost:9001 | `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD` |
+| Postgres | `localhost:5432`, db `opensky` | `POSTGRES_USER` / `POSTGRES_PASSWORD` |
+
+Create the `bronze` bucket in MinIO once, then turn on `ingest_bronze_dag` in Airflow.
+Check pipeline health at any time:
+
+```bash
+docker exec -i opensky-postgres psql -U opensky -d opensky < sql/checks/pipeline_health.sql
+```
+
+Run the tests (no network, MinIO or Postgres needed): `pytest -q`
 
 ## Project structure
 
 ```
 opensky-medallion/
+├── docker-compose.yml         # MinIO, Postgres, Airflow (init, api-server, scheduler, dag-processor)
+├── airflow/
+│   ├── Dockerfile             # apache/airflow:3.3.2 + our runtime packages
+│   └── requirements.txt
+├── dags/
+│   └── ingest_bronze_dag.py   # */5 min → ingest_once()
+├── sql/
+│   ├── init/                  # run once on an empty Postgres volume
+│   │   ├── 01_pipeline_runs.sql   # audit.pipeline_runs
+│   │   └── 02_airflow_db.sql      # Airflow metadata DB
+│   └── checks/
+│       └── pipeline_health.sql    # freshness, outcomes, gaps, credits, failures, stuck runs
 ├── src/
 │   ├── common/
 │   │   ├── config.py          # settings from .env, India bounding box
+│   │   ├── audit.py           # pipeline_runs writer (never breaks ingestion)
 │   │   └── logger.py
 │   └── ingestion/
 │       ├── auth.py            # OAuth2 client-credentials token manager
 │       ├── opensky_client.py  # /states/all with retry + rate-limit handling
-│       ├── writer.py          # raw JSON → partitioned Bronze folder
-│       ├── run_ingest.py      # entry point (once or --loop)
-│       └── inspect_bronze.py  # see what landed
-├── tests/test_ingestion.py    # mocked API tests, no network needed
+│       ├── writer.py          # Local + MinIO Bronze writers, same write()
+│       ├── run_ingest.py      # ingest_once(); CLI: once or --loop
+│       └── inspect_bronze.py  # see what landed (local backend)
+├── tests/
+│   ├── test_ingestion.py      # client + local writer
+│   └── bronze/                # MinIO writer + run audit
 ├── .env.example
 └── requirements.txt
 ```
@@ -248,6 +296,53 @@ and Airflow's own metadata DB), and the **Airflow** scheduler and web UI.
 2. Make sure `.env` is still ignored, and that no MinIO or Postgres passwords are hard-coded in `docker-compose.yml` (read them from `.env`).
 3. Commit and push: `git commit -m "Week 2: Airflow + MinIO Bronze pipeline"`.
    ✅ Done when: someone can clone the repo, fill in `.env`, run `docker compose up -d`, and see data arrive.
+
+---
+
+### What I learned in Week 2
+
+1. **Docker Compose stack:** ran MinIO, Postgres and Airflow as one local stack.
+   - Every service has a health check and reads its credentials from `.env`.
+   - Ports are bound to localhost only.
+   - Named volumes keep the data when containers are recreated.
+   - When the `minio/minio` image disappeared from Docker Hub, I switched to a frozen
+     Bitnami build of the same release. A dependency you rely on can vanish, so pin versions.
+2. **Object storage:** wrote Bronze files to MinIO through the S3 API with `boto3`.
+   - A `PUT` is atomic, so the `.tmp` + rename step from Week 1 isn't needed.
+   - The local and MinIO writers share one `write()` method and one folder layout, so the
+     runner and the Week 3 Spark jobs don't care which backend is used.
+3. **Audit table:** every attempt writes a row to `audit.pipeline_runs` with the same
+   `run_id` as its Bronze file. That traces any file back to its run, and any run to its file.
+   - The row is inserted as `running` and updated at the end, so a run killed mid-way stays
+     visible as stuck instead of disappearing.
+   - Audit errors are logged but never stop ingestion, because collecting data comes first.
+4. **Airflow 3:** set up the `api-server`, `scheduler` and `dag-processor` with LocalExecutor,
+   and a separate metadata database. The DAG settings:
+   - `catchup=False`, because the API only returns the current snapshot.
+   - `max_active_runs=1`, so two runs never overlap.
+   - 2 retries, and a 4-minute timeout so a run finishes before the next one is due.
+   - Running out of credits ends the task as **skipped**, not failed, because retrying can't fix it.
+5. **Failure tests on the running pipeline:**
+   - **MinIO stopped:** the 18:50 run failed all 3 attempts, and the audit table showed
+     `Bronze write: Could not connect…`. After I restarted MinIO, the next run's retry
+     succeeded on its own. Those 3 API calls were still paid for (4 credits each) but their
+     data was lost. A retry can cost money, and a down storage layer loses data unless it's buffered.
+   - **Wrong OpenSky secret:** the task failed with `Failed after 3 attempts`. That message
+     doesn't say the password was wrong, and the code retries a wrong password 9 times
+     (3 in the client × 3 Airflow attempts). Errors that retrying can't fix should fail
+     at once with a clear message. That's a fix for later.
+6. **Monitoring with SQL:** `sql/checks/pipeline_health.sql` checks freshness against a
+   15-minute SLA, success and failure counts, gaps between runs (with `LAG`), credit usage and stuck runs.
+   - My first credit query (`max − min` of credits left) was wrong: OpenSky tops credits
+     up during the day, and failed runs also use credits. Comparing each run with the
+     previous one and adding up only the drops gives the real figure: **4 credits per call**.
+7. **Windows networking:** AVG antivirus intercepts HTTPS on the host. Python rejected AVG's
+   certificate, while traffic from Docker containers wasn't intercepted. The fix is an
+   antivirus exception, never `verify=False`.
+
+![Airflow grid view: green runs, plus the red run from the MinIO test](docs/images/week2-airflow-grid.png)
+![MinIO console: Bronze files in date/hour partitions](docs/images/week2-minio-bronze.png)
+![Health check output from pipeline_health.sql](docs/images/week2-health-checks.png)
 
 ### Interview talking points from Week 2
 - Orchestration vs scheduling: retries, `catchup`, `max_active_runs`, and task states
